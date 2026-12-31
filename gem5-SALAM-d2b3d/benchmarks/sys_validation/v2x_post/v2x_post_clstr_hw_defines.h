@@ -1,0 +1,17 @@
+//BEGIN GENERATED CODE
+//Cluster: V2X_POST_CLSTR
+//NonCoherentDMA
+#define DMA_Flags 0x10020000
+#define DMA_RdAddr 0x10020001
+#define DMA_WrAddr 0x10020009
+#define DMA_CopyLen 0x10020011
+//Accelerator: TOP
+#define TOP 0x10020040
+//Accelerator: DELTA_TO_BOXES3D
+#define DELTA_TO_BOXES3D 0x10020080
+#define DELTAS_A 0x100200c0
+#define ANCHORS 0x10020100
+#define OUTPUT_A 0x10020140
+#define DELTAS_B 0x10020180
+#define OUTPUT_B 0x100201c0
+//END GENERATED CODE

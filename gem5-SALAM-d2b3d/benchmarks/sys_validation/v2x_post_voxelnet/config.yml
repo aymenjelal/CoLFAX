@@ -1,0 +1,543 @@
+---
+acc_cluster:
+  - Name: v2x_post_clstr
+  - DMA:
+    - Name: dma_in
+      MaxReqSize: 256
+      BufferSize: 32768
+      PIOMaster: LocalBus
+      Type: NonCoherent
+      InterruptNum: 95
+    - Name: dma_out
+      MaxReqSize: 256
+      BufferSize: 32768
+      PIOMaster: LocalBus
+      Type: NonCoherent
+      InterruptNum: 96
+    - Name: dma_iou
+      MaxReqSize: 256
+      BufferSize: 32768
+      PIOMaster: LocalBus
+      Type: NonCoherent
+      InterruptNum: 97
+    - Name: dma_wbf
+      MaxReqSize: 256
+      BufferSize: 32768
+      PIOMaster: LocalBus
+      Type: NonCoherent
+      InterruptNum: 98
+    - Name: dma_nms
+      MaxReqSize: 256
+      BufferSize: 32768
+      PIOMaster: LocalBus
+      Type: NonCoherent
+      InterruptNum: 99
+  - Accelerator:
+    - Name: Top
+      IrPath: hw/top.ll
+      PIOSize: 25
+      InterruptNum: 68
+      PIOMaster: LocalBus
+      # Local to PIO
+      LocalSlaves: LocalBus
+      Debug: False
+  - Accelerator:
+    - Name: delta_to_boxes3d
+      Type: FixedLatency
+      PipelineStages: 15
+      Debug: False
+      PIOSize: 5
+      PIOMaster: LocalBus
+    - Var:
+      - Name: DELTAS_A
+        Type: SPM
+        Size: 65536
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: DELTAS_B
+        Type: SPM
+        Size: 65536
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: OUTPUT_A
+        Type: SPM
+        Size: 65536
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: OUTPUT_B
+        Type: SPM
+        Size: 65536
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+  - Accelerator:
+    - Name: iou_stage
+      IrPath: hw/iou_stage.ll
+      # PIO layout (PIOSize=21):
+      #   +0  : flags            (uint8_t)
+      #   +1  : boxes_base_addr  (uint64_t slot, CPU writes low 32 bits)
+      #   +9  : counts_base_addr (uint64_t slot, CPU writes low 32 bits)
+      #   +17 : K                (uint32_t, CAV count this frame)
+      PIOSize: 21
+      InterruptNum: 71
+      PIOMaster: LocalBus
+      LocalSlaves: LocalBus
+      # Same clock as iou_top/iou_peer -- iou_stage/iou_top/iou_peer are
+      # all part of the same logical IoU accelerator block (iou_stage and
+      # iou_top are just its orchestration/control kernels, iou_peer its
+      # comparison unit), so all three run at the Verilog reference's
+      # clock, distinct from top/delta_to_boxes3d's 1.3ns.
+      ClockPeriod: 2.3
+      Debug: False
+    - Var:
+      # One IOU_PEER_MAX_BOXES(256)-box slot per CAV (16 CAVs max * 256
+      # boxes * 16 bytes/box). Staged once per frame by iou_stage; iou_top
+      # only ever reads this bank, never DMAs during the pair loop.
+      - Name: IOU_ALL_BOXES
+        Type: SPM
+        Size: 65536
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: IOU_COUNTS
+        Type: SPM
+        Size: 64
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+  - Accelerator:
+    - Name: iou_top
+      IrPath: hw/iou_top.ll
+      # PIO layout (PIOSize=21):
+      #   +0  : flags        (uint8_t)
+      #   +1  : k            (uint32_t, query CAV index)
+      #   +5  : j            (uint32_t, comparison CAV index)
+      #   +9  : nk           (uint32_t, query box count)
+      #   +13 : nj           (uint32_t, comparison box count)
+      #   +17 : pair_sum_out (float32, written by iou_top)
+      PIOSize: 21
+      InterruptNum: 70
+      PIOMaster: LocalBus
+      LocalSlaves: LocalBus
+      # Same clock as iou_stage/iou_peer -- see iou_stage's ClockPeriod
+      # comment above.
+      ClockPeriod: 2.3
+      Debug: False
+  - Accelerator:
+    # No InterruptNum: driven by iou_top's hardware (polled), the same way
+    # delta_to_boxes3d is driven by top -- not CPU-fired directly anymore.
+    - Name: iou_peer
+      Type: IouPeer
+      # cycles = PipelineStages + ceil(nk*nj / BoxesPerCycle), fired once
+      # per (k,j) pair. Distinct SimObject (IouPeerUnit) from
+      # delta_to_boxes3d's FixedLatencyUnit -- different hardware block,
+      # different formula.
+      PipelineStages: 34
+      BoxesPerCycle: 8
+      # iou_peer's own clock, independent of the rest of the cluster
+      # (which runs at acc.llvm_interface.clock_period = 1.3ns) -- matches
+      # the Verilog reference design's clock.
+      ClockPeriod: 2.3
+      Debug: False
+      # Fired once per (k,j) pair (not once per query box -- see
+      # iou_top.c): config carries nk*nj, the whole pair's comparison
+      # count, so cycles = PipelineStages + ceil(nk*nj / BoxesPerCycle)
+      # covers the full matrix in one fire.
+      # PIO layout (PIOSize=9):
+      #   +0  : flags        (uint8_t)
+      #   +1  : config       (uint32_t: nk*nj, total comparisons)
+      #   +5  : best_iou_out (float32)
+      PIOSize: 9
+      PIOMaster: LocalBus
+  - Accelerator:
+    - Name: wbf_stage
+      IrPath: hw/wbf_stage.ll
+      # Mirrors iou_stage exactly: fired once per frame, DMAs every CAV's
+      # real WBF input boxes (label+score+x1+y1+x2+y2, 24 bytes/box --
+      # sw/framesets/*/wbf_input_dump_N.csv via gen_wbf_boxes.py) from DRAM
+      # into a local SPM bank, so the *memory-bandwidth* cost of moving
+      # this data is modeled with real per-CAV byte counts even though the
+      # compute side (wbf_top/wbf_peer) still uses a synthetic comparison
+      # count -- same "real DMA traffic, timing-only compute" split
+      # iou_stage/iou_top already use.
+      # PIO layout (PIOSize=21):
+      #   +0  : flags            (uint8_t)
+      #   +1  : boxes_base_addr  (uint64_t slot, CPU writes low 32 bits)
+      #   +9  : counts_base_addr (uint64_t slot, CPU writes low 32 bits)
+      #   +17 : K                (uint32_t, CAV count this frame)
+      PIOSize: 21
+      InterruptNum: 73
+      PIOMaster: LocalBus
+      LocalSlaves: LocalBus
+      # Same clock as the rest of the IoU-family accelerators.
+      ClockPeriod: 2.3
+      Debug: False
+    - Var:
+      # One WBF_MAX_QUERY_BOXES(256)-box slot per CAV (16 CAVs max * 256
+      # boxes * 24 bytes/box -- label+score+x1+y1+x2+y2, matches
+      # gen_wbf_boxes.py's blob layout). Staged once per frame by
+      # wbf_stage; never read back by wbf_top/wbf_peer (timing-only
+      # compute, same convention iou_stage/iou_top already use for
+      # IOU_ALL_BOXES).
+      - Name: WBF_BOXES
+        Type: SPM
+        Size: 98304
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: WBF_COUNTS
+        Type: SPM
+        Size: 64
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+  - Accelerator:
+    - Name: wbf_top
+      IrPath: hw/wbf_top.ll
+      # Fired once per LABEL GROUP (not once per box -- see wbf_top.c's
+      # header for why an earlier per-box design was reverted: it paid
+      # ~30x the fixed per-fire PIO/interrupt overhead of iou_top's
+      # once-per-pair firing for the same frame, despite doing less real
+      # comparison work overall). This fire only charges hardware cycles
+      # for a synthetic (not real) aggregate comparison count -- see
+      # main.cpp's WBF_SYNTHETIC_NUM_LABELS placeholder and wbf_peer.h's
+      # header for what real data would be needed to make it real.
+      # PIO layout (PIOSize=5):
+      #   +0 : flags           (uint8_t)
+      #   +1 : num_comparisons (uint32_t, this label group's total)
+      PIOSize: 5
+      InterruptNum: 72
+      PIOMaster: LocalBus
+      LocalSlaves: LocalBus
+      # Same clock as the rest of the IoU-family accelerators.
+      ClockPeriod: 2.3
+      Debug: False
+  - Accelerator:
+    # No InterruptNum: driven by wbf_top's hardware (polled), the same way
+    # iou_peer is driven by iou_top -- not CPU-fired directly.
+    - Name: wbf_peer
+      Type: IouPeer
+      # Reuses IouPeerUnit -- no new SimObject needed. Deliberately mirrors
+      # iou_peer's own PipelineStages/BoxesPerCycle exactly (same hardware
+      # throughput assumption, 8 comparisons/cycle), rather than deriving
+      # constants from wbf_utils.cpp's specific find_matching_box_fast_hw
+      # model (pipeline_latency_cycles=6, bus_width_bytes=16, 1/cycle) --
+      # that desktop timing model is treated as a placeholder here, not a
+      # fixed hardware spec to replicate bit-for-bit.
+      PipelineStages: 34
+      BoxesPerCycle: 8
+      ClockPeriod: 2.3
+      Debug: False
+      # PIO layout (PIOSize=9), identical contract to iou_peer:
+      #   +0 : flags        (uint8_t)
+      #   +1 : config       (uint32_t: resident cluster count)
+      #   +5 : best_iou_out (float32, never real -- timing only)
+      PIOSize: 9
+      PIOMaster: LocalBus
+  - Accelerator:
+    - Name: nms_stage
+      IrPath: hw/nms_stage.ll
+      # Mirrors wbf_stage exactly: fired once per frame, DMAs the same
+      # real per-CAV survivor boxes (wbf_real_boxes/wbf_real_box_count --
+      # the real reference's post_process() feeds the identical pooled
+      # box2d/score list into BOTH the wbf and NMS branches before
+      # branching on post_processor_type, so reusing that data here is
+      # the accurate choice, not just a convenient shortcut) into its own
+      # local SPM bank. NMS and WBF are alternative post-processors in a
+      # real deployment (never both active at once), so NMS gets its own
+      # independent DMA transfer rather than assuming WBF's staging
+      # already happened -- same "real DMA traffic, timing-only compute"
+      # split iou_stage/iou_top and wbf_stage/wbf_top already use. Compute
+      # side reuses iou_top/iou_peer directly (see sw/nms_peer.h) -- no
+      # new SimObject or PIO-fireable accelerator needed for that part.
+      # PIO layout (PIOSize=21):
+      #   +0  : flags            (uint8_t)
+      #   +1  : boxes_base_addr  (uint64_t slot, CPU writes low 32 bits)
+      #   +9  : counts_base_addr (uint64_t slot, CPU writes low 32 bits)
+      #   +17 : K                (uint32_t, CAV count this frame)
+      PIOSize: 21
+      InterruptNum: 74
+      PIOMaster: LocalBus
+      LocalSlaves: LocalBus
+      # Same clock as the rest of the IoU-family accelerators.
+      ClockPeriod: 2.3
+      Debug: False
+    - Var:
+      # Same layout/size as WBF_BOXES -- reuses the identical real box
+      # blob (label+score+x1+y1+x2+y2, 24 bytes/box), just via NMS's own
+      # independent DMA transfer/local bank.
+      - Name: NMS_BOXES
+        Type: SPM
+        Size: 98304
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+    - Var:
+      - Name: NMS_COUNTS
+        Type: SPM
+        Size: 64
+        Ports: 7
+        ReadyMode: False
+        ResetOnRead: False
+hw_config:
+  top:
+  iou_stage:
+  iou_top:
+  wbf_stage:
+  wbf_top:
+  nms_stage:
+  delta:
+    instructions:
+      add:
+        functional_unit: 1
+        functional_unit_limit: 0
+        opcode_num: 13
+        runtime_cycles: 1
+      addrspacecast:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 50
+        runtime_cycles: 1
+      alloca:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 31
+        runtime_cycles: 0
+      and_inst:
+        functional_unit: 4
+        functional_unit_limit: 0
+        opcode_num: 28
+        runtime_cycles: 0
+      ashr:
+        functional_unit: 3
+        functional_unit_limit: 0
+        opcode_num: 27
+        runtime_cycles: 1
+      bitcast:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 49
+        runtime_cycles: 0
+      br:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 2
+        runtime_cycles: 0
+      call:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 56
+        runtime_cycles: 0
+      fadd:
+        functional_unit: 6
+        functional_unit_limit: 0
+        opcode_num: 14
+        runtime_cycles: 5
+      fcmp:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 54
+        runtime_cycles: 1
+      fdiv:
+        functional_unit: 10
+        functional_unit_limit: 0
+        opcode_num: 21
+        runtime_cycles: 16
+      fence:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 35
+        runtime_cycles: 0
+      fmul:
+        functional_unit: 9
+        functional_unit_limit: 0
+        opcode_num: 18
+        runtime_cycles: 4
+      fpext:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 46
+        runtime_cycles: 0
+      fptosi:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 42
+        runtime_cycles: 0
+      fptoui:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 41
+        runtime_cycles: 0
+      fptrunc:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 45
+        runtime_cycles: 0
+      frem:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 24
+        runtime_cycles: 16
+      fsub:
+        functional_unit: 6
+        functional_unit_limit: 0
+        opcode_num: 16
+        runtime_cycles: 5
+      gep:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 34
+        runtime_cycles: 0
+      icmp:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 53
+        runtime_cycles: 1
+      indirectbr:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 4
+        runtime_cycles: 0
+      inttoptr:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 48
+        runtime_cycles: 0
+      invoke:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 5
+        runtime_cycles: 0
+      landingpad:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 66
+        runtime_cycles: 0
+      load:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 32
+        runtime_cycles: 0
+      lshr:
+        functional_unit: 3
+        functional_unit_limit: 0
+        opcode_num: 26
+        runtime_cycles: 1
+      mul:
+        functional_unit: 2
+        functional_unit_limit: 0
+        opcode_num: 17
+        runtime_cycles: 1
+      or_inst:
+        functional_unit: 4
+        functional_unit_limit: 0
+        opcode_num: 29
+        runtime_cycles: 0
+      phi:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 55
+        runtime_cycles: 0
+      ptrtoint:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 47
+        runtime_cycles: 0
+      resume:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 6
+        runtime_cycles: 0
+      ret:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 1
+        runtime_cycles: 0
+      sdiv:
+        functional_unit: 2
+        functional_unit_limit: 0
+        opcode_num: 20
+        runtime_cycles: 1
+      select:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 57
+        runtime_cycles: 0
+      sext:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 40
+        runtime_cycles: 0
+      shl:
+        functional_unit: 3
+        functional_unit_limit: 0
+        opcode_num: 25
+        runtime_cycles: 1
+      srem:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 23
+        runtime_cycles: 1
+      store:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 33
+        runtime_cycles: 0
+      sub:
+        functional_unit: 1
+        functional_unit_limit: 0
+        opcode_num: 15
+        runtime_cycles: 1
+      switch_inst:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 3
+        runtime_cycles: 0
+      trunc:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 38
+        runtime_cycles: 0
+      udiv:
+        functional_unit: 2
+        functional_unit_limit: 0
+        opcode_num: 19
+        runtime_cycles: 1
+      uitofp:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 43
+        runtime_cycles: 0
+      unreachable:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 7
+        runtime_cycles: 0
+      urem:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 22
+        runtime_cycles: 1
+      vaarg:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 60
+        runtime_cycles: 0
+      xor_inst:
+        functional_unit: 4
+        functional_unit_limit: 0
+        opcode_num: 30
+        runtime_cycles: 1
+      zext:
+        functional_unit: 0
+        functional_unit_limit: 0
+        opcode_num: 39
+        runtime_cycles: 0

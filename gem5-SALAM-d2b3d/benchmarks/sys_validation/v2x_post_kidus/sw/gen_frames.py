@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""
+gen_frames.py -- convert cached TensorRT outputs (OpenCOOD PointPillars
+psm/rm tensors) into Q16.16 blobs linked into the gem5 bare-metal benchmark.
+
+Input files (per frame, per CAV), 36-byte header (int32 ndim + ndim*int64
+dims) followed by float32 data:
+    f<FFFFFF>_c<CAVID>_rm.bin   [1, 14, 100, 176]  regression map
+    f<FFFFFF>_c<CAVID>_psm.bin  [1,  2, 100, 176]  classification logits
+
+Flattening matches opencood_cpp_delta_compare/src/acc/preprocess.c:
+    box row = (h*W + w)*2 + a,   rm channel = a*7 + f
+Sigmoid is fused into the accelerator, so each input row carries 8 Q16.16
+fields: [dx, dy, dz, dd0, dd1, dd2, dyaw, psm].
+
+Outputs (in --out-dir, default: this script's directory):
+    frames_input.bin   int32  [TOTAL_CAVS][H*W*2][8]
+    frames.S           .incbin wrapper exposing frames_input
+    frames.h           frame table (NUM_FRAMES, frame_cav_count[], ids)
+
+Usage:
+    ./gen_frames.py --cache-dir ~/V2X/opencood_cpp_delta_compare/trt_cache \
+        [--frames f000000,f000123 | --auto-per-cav-count] [--out-dir DIR]
+"""
+import argparse
+import os
+import re
+import struct
+import sys
+from collections import defaultdict
+
+import numpy as np
+
+FRAC_BITS = 16
+Q_ONE = 1 << FRAC_BITS
+
+
+def read_tensor(path):
+    with open(path, "rb") as f:
+        ndim = struct.unpack("<i", f.read(4))[0]
+        dims = struct.unpack(f"<{ndim}q", f.read(8 * ndim))
+        data = np.fromfile(f, dtype="<f4")
+    assert data.size == np.prod(dims), f"{path}: size mismatch {dims}"
+    return data.reshape(dims)
+
+
+def flatten_rm(rm):
+    """[1,14,H,W] float -> [H*W*2, 7] float, matching preprocess.c."""
+    _, C, H, W = rm.shape
+    assert C == 14, f"expected 14 rm channels, got {C}"
+    # channel c = a*7 + f  ->  reshape to [a, f, H, W], then order rows
+    # as (h, w, a) with fields contiguous.
+    return rm.reshape(2, 7, H, W).transpose(2, 3, 0, 1).reshape(-1, 7)
+
+
+def flatten_psm(psm):
+    """[1,2,H,W] float -> [H*W*2] float, same (h, w, a) row order."""
+    _, A, H, W = psm.shape
+    assert A == 2, f"expected 2 psm channels, got {A}"
+    return psm.reshape(2, H, W).transpose(1, 2, 0).reshape(-1)
+
+
+def to_q16(x):
+    q = np.rint(x.astype(np.float64) * Q_ONE)
+    lo, hi = np.iinfo(np.int32).min, np.iinfo(np.int32).max
+    n_clip = int(np.count_nonzero((q < lo) | (q > hi)))
+    if n_clip:
+        print(f"  warning: {n_clip} values clipped to Q16.16 range")
+    return np.clip(q, lo, hi).astype("<i4")
+
+
+def scan_cache(cache_dir):
+    """-> {frame_id: [cav_id, ...]} with CAV ids sorted numerically."""
+    pat = re.compile(r"^f(\d+)_c(\d+)_rm\.bin$")
+    frames = defaultdict(list)
+    for name in os.listdir(cache_dir):
+        m = pat.match(name)
+        if m:
+            frames[m.group(1)].append(m.group(2))
+    return {f: sorted(cavs, key=int) for f, cavs in frames.items()}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--cache-dir", required=True)
+    ap.add_argument("--out-dir", default=os.path.dirname(os.path.abspath(__file__)))
+    sel = ap.add_mutually_exclusive_group()
+    sel.add_argument("--frames", help="comma-separated ids, e.g. f000000,f000123")
+    sel.add_argument("--auto-per-cav-count", action="store_true",
+                     help="first frame of each distinct CAV count (default)")
+    args = ap.parse_args()
+
+    frames = scan_cache(args.cache_dir)
+    if not frames:
+        sys.exit(f"no rm files found in {args.cache_dir}")
+
+    if args.frames:
+        ids = [f.lstrip("f") for f in args.frames.split(",")]
+        ids = [i if i in frames else None for i in ids]
+        if None in ids:
+            sys.exit(f"frame not found in cache: {args.frames}")
+        selected = ids
+    else:
+        # first frame (lowest id) for each distinct CAV count, ascending count
+        by_count = {}
+        for fid in sorted(frames):
+            n = len(frames[fid])
+            by_count.setdefault(n, fid)
+        selected = [by_count[n] for n in sorted(by_count)]
+
+    input_parts, table = [], []
+    boxes = None
+    for fid in selected:
+        cavs = frames[fid]
+        print(f"frame f{fid}: {len(cavs)} CAVs {cavs}")
+        for cav in cavs:
+            rm = read_tensor(os.path.join(args.cache_dir, f"f{fid}_c{cav}_rm.bin"))
+            psm = read_tensor(os.path.join(args.cache_dir, f"f{fid}_c{cav}_psm.bin"))
+            d = flatten_rm(rm)
+            p = flatten_psm(psm)
+            assert boxes in (None, d.shape[0])
+            boxes = d.shape[0]
+            # interleave: [dx..dyaw, psm] per box, all Q16.16
+            row8 = np.concatenate([d, p[:, None]], axis=1)
+            input_parts.append(to_q16(row8))
+        table.append((fid, len(cavs)))
+
+    inp = np.concatenate(input_parts)
+    os.makedirs(args.out_dir, exist_ok=True)
+    inp.tofile(os.path.join(args.out_dir, "frames_input.bin"))
+
+    total_cavs = sum(n for _, n in table)
+    with open(os.path.join(args.out_dir, "frames.h"), "w") as f:
+        f.write("/* GENERATED by gen_frames.py -- do not edit.\n")
+        for fid, n in table:
+            f.write(f" *   f{fid}: {n} CAVs\n")
+        f.write(" */\n")
+        f.write("#ifndef __FRAMES_H__\n#define __FRAMES_H__\n\n")
+        f.write("#include <inttypes.h>\n\n")
+        f.write(f"#define NUM_FRAMES    {len(table)}\n")
+        f.write(f"#define TOTAL_CAVS    {total_cavs}\n")
+        f.write(f"#define BOXES_PER_CAV {boxes}\n\n")
+        counts = ", ".join(str(n) for _, n in table)
+        f.write(f"static const int frame_cav_count[NUM_FRAMES] = {{ {counts} }};\n")
+        ids = ", ".join(fid.lstrip("0") or "0" for fid, _ in table)
+        f.write(f"static const int frame_id[NUM_FRAMES] = {{ {ids} }};\n\n")
+        f.write("/* Q16.16 rows [dx,dy,dz,dd0,dd1,dd2,dyaw,psm]:\n")
+        f.write(" * [TOTAL_CAVS][BOXES_PER_CAV][8] */\n")
+        f.write("extern const int32_t frames_input[];\n\n")
+        f.write("#endif\n")
+
+    with open(os.path.join(args.out_dir, "frames.S"), "w") as f:
+        f.write("/* GENERATED by gen_frames.py -- do not edit. */\n")
+        f.write("\t.section .data\n")
+        f.write("\t.balign 64\n")
+        f.write("\t.global frames_input\nframes_input:\n")
+        f.write('\t.incbin "frames_input.bin"\n')
+
+    mb = inp.nbytes / 1e6
+    print(f"\n{len(table)} frames, {total_cavs} CAVs, {boxes} boxes/CAV, "
+          f"{mb:.1f} MB embedded")
+
+
+if __name__ == "__main__":
+    main()
