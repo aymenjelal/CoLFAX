@@ -1,0 +1,34 @@
+cd /workspace/gem5-SALAM
+
+TRACE=BM_ARM_OUT/benchmarks/sys_validation/v2x_post_kidus/debug-trace.txt
+FRAME_NAME="f000269"
+NUM_CAVS=2
+SKIP_TOP=0
+
+echo -e "Frame\tNumber of Cavs\tdma_in bytes\tdma_in time\tdma_out_bytes\tdma_out_time\tMin cycle\tMax cycle\ttotal cycle\ttotal time"
+
+runtime_stats=$(grep "Runtime:.*cycles" "$TRACE" \
+  | awk -v skip="$SKIP_TOP" 'NR > skip {
+      x=$2; sum+=x; n++;
+      if (n==1 || x<min) min=x;
+      if (n==1 || x>max) max=x;
+    }
+    END {
+      printf "%d\t%d\t%d\t%.3f", min, max, sum, sum/1000;
+    }')
+
+dma_in_stats=$(
+  paste \
+    <(grep "dma_in: SRC" "$TRACE" | awk -F'LEN:' '{print $2}') \
+    <(grep "dma_in: Transfer completed" "$TRACE" | awk '{print $(NF-1)}') \
+  | awk '{bytes+=$1; us+=$2} END {printf "%d\t%.3f", bytes, us}'
+)
+
+dma_out_stats=$(
+  paste \
+    <(grep "dma_out: SRC" "$TRACE" | awk -F'LEN:' '{print $2}') \
+    <(grep "dma_out: Transfer completed" "$TRACE" | awk '{print $(NF-1)}') \
+  | awk '{bytes+=$1; us+=$2} END {printf "%d\t%.3f", bytes, us}'
+)
+
+echo -e "$FRAME_NAME\t$NUM_CAVS\t$dma_in_stats\t$dma_out_stats\t$runtime_stats"

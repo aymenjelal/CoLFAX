@@ -123,3 +123,7 @@ python scripts/convert_pcd_to_bin.py --root /path/to/dataset
 
 The models in the paper were trained with
 [OpenCOOD](https://github.com/DerrickXuNu/OpenCOOD) by the UCLA Mobility Lab.
+
+## gem5-SALAM accelerator simulation
+
+`gem5-SALAM-d2b3d/` contains the gem5-SALAM simulator with the V2X post-processing accelerator. See [gem5-SALAM-d2b3d/README_V2X.md](gem5-SALAM-d2b3d/README_V2X.md) for build and run instructions.
